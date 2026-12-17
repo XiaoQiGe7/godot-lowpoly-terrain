@@ -1,0 +1,8 @@
+.godot/
+artifacts/
+
+# Local files from the former .NET project
+Tests/obj/
+Tests/bin/
+.vs/
+Assets/PolygonDungeon/
