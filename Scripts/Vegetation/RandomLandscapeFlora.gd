@@ -75,25 +75,127 @@ func update_view(eye: Vector3):
         if chunk.detailed: near_count += chunk.count
         if chunk.shadows: shadow_count += chunk.count
 
-func build(ground: Ground, recipe: Dictionary):
+# A soft main-thread budget: individual mesh commits cannot be interrupted.
+const EDITOR_BUDGET_US := 3000
+var editor_max_slice_ms := 0.0
+var editor_build_ms := 0.0
+var editor_slices := 0
+var _editor_job: EditorBuild
+
+class EditorBuild extends RefCounted:
+    signal resumed
+    var owner_ref: WeakRef
+    var ground_ref: WeakRef
+    var tree: SceneTree
+    var cancelled := false
+    var waiting := false
+    var started := Time.get_ticks_usec()
+    var slice_started := started
+    var max_slice_us := 0
+    var slices := 0
+
+    func _init(owner: Node, ground: Node):
+        owner_ref = weakref(owner)
+        ground_ref = weakref(ground)
+        tree = owner.get_tree()
+        owner.tree_exiting.connect(cancel)
+        ground.tree_exiting.connect(cancel)
+
+    func alive() -> bool:
+        if cancelled: return false
+        var owner = owner_ref.get_ref()
+        var ground = ground_ref.get_ref()
+        return is_instance_valid(owner) and is_instance_valid(ground) and owner.is_inside_tree() and ground.is_inside_tree() and not owner.is_queued_for_deletion() and not ground.is_queued_for_deletion()
+
+    func due(reserve_us := 0) -> bool:
+        return cancelled or Time.get_ticks_usec()-slice_started >= EDITOR_BUDGET_US-reserve_us
+
+    func record_slice():
+        max_slice_us = maxi(max_slice_us,Time.get_ticks_usec()-slice_started)
+        slices += 1
+
+    func pause() -> bool:
+        record_slice()
+        if not alive(): return false
+        waiting = true
+        tree.process_frame.connect(wake,CONNECT_ONE_SHOT)
+        await resumed
+        # tree_exiting wakes the await chain before the node is freed.
+        # Cancellation reads only this RefCounted state after the suspension.
+        if not alive(): return false
+        slice_started = Time.get_ticks_usec()
+        return true
+
+    func wake():
+        waiting = false
+        resumed.emit()
+
+    func cancel():
+        cancelled = true
+        if waiting:
+            if tree.process_frame.is_connected(wake): tree.process_frame.disconnect(wake)
+            wake()
+
+    func disconnect_signals():
+        for ref in [owner_ref,ground_ref]:
+            var node = ref.get_ref()
+            if is_instance_valid(node) and node.tree_exiting.is_connected(cancel):
+                node.tree_exiting.disconnect(cancel)
+
+func _prepare(ground: Ground, recipe: Dictionary):
     land = ground
     if recipe.get("density",0)==1:
         spread = recipe.forest_width*0.5
         area_scale = pow(spread/Ground.HALF,2)
     tree_target = scaled_count(recipe.trees)
+
+func build(ground: Ground, recipe: Dictionary):
+    _prepare(ground,recipe)
     if tree_target: forest(recipe)
     if recipe.grass: ground_cover(recipe)
     if recipe.rocks: stones(recipe)
+
+# Use a fresh, hidden node already in the tree. Cancel it before changing ground.
+# False means the candidate must be discarded, including partial geometry.
+func build_editor(ground: Ground, recipe: Dictionary) -> bool:
+    if not is_inside_tree() or is_queued_for_deletion() or _editor_job != null: return false
+    if not is_instance_valid(ground) or not ground.is_inside_tree() or ground.is_queued_for_deletion(): return false
+    var job := EditorBuild.new(self,ground)
+    _editor_job = job
+    var settings := recipe.duplicate(true)
+    _prepare(ground,settings)
+    var complete := true
+    if tree_target: complete = await _forest(settings,job)
+    if complete and settings.grass: complete = await _ground_cover(settings,job)
+    if complete and settings.rocks: complete = await _stones(settings,job)
+    if not complete or not job.alive():
+        job.disconnect_signals()
+        return false
+    job.record_slice()
+    editor_max_slice_ms = job.max_slice_us*0.001
+    editor_build_ms = (Time.get_ticks_usec()-job.started)*0.001
+    editor_slices = job.slices
+    _editor_job = null
+    job.disconnect_signals()
+    return true
 
 func scaled_count(count: int) -> int:
     return maxi(1,roundi(count*area_scale)) if count>0 else 0
 
 func batch(mesh: Mesh, poses: Array, material: Material) -> MultiMeshInstance3D:
+    return await _batch(mesh,poses,material,null)
+
+func _batch(mesh: Mesh, poses: Array, material: Material, job: EditorBuild) -> MultiMeshInstance3D:
+    if job != null and job.due():
+        if not await job.pause(): return null
     var mm := MultiMesh.new()
     mm.transform_format = MultiMesh.TRANSFORM_3D
     mm.mesh = mesh
     mm.instance_count = poses.size()
-    for i in poses.size(): mm.set_instance_transform(i,poses[i])
+    for i in poses.size():
+        if job != null and job.due():
+            if not await job.pause(): return null
+        mm.set_instance_transform(i,poses[i])
     var node := MultiMeshInstance3D.new()
     node.multimesh = mm
     node.material_override = material
@@ -101,7 +203,140 @@ func batch(mesh: Mesh, poses: Array, material: Material) -> MultiMeshInstance3D:
     add_child(node)
     return node
 
+# Greedy Poisson-disk thinning in score order. A larger target keeps the same prefix.
+const TREE_GAP := 2.8
+
+func _spaced_sites(candidates: Array[Vector4], job: EditorBuild = null) -> Array[Vector4]:
+    var buckets := {}
+    var accepted: Array[Vector4] = []
+    for point in candidates:
+        if job != null and job.due():
+            if not await job.pause(): return []
+        var pos := Vector2(point.x,point.z)
+        var cell := Vector2i((pos/TREE_GAP).floor())
+        if _too_close(pos,cell,buckets): continue
+        if not buckets.has(cell): buckets[cell] = []
+        buckets[cell].append(pos)
+        accepted.append(point)
+        if accepted.size()==tree_target: break
+    return accepted
+
+# Mirror Godot SortArray's partition and insertion order, including equal scores.
+# Native sort_custom calls back into GDScript for every comparison in one slice.
+func _sort_sites(points: Array[Vector4], job: EditorBuild) -> bool:
+    if job == null:
+        points.sort_custom(func(a: Vector4,b: Vector4): return a.w>b.w)
+        return true
+    if points.size()<2: return true
+    var depth := 0
+    var length := points.size()
+    while length>1:
+        depth += 1
+        length >>= 1
+    var pending: Array[Vector3i] = [Vector3i(0,points.size(),depth*2)]
+    while not pending.is_empty():
+        var range_info := pending.pop_back() as Vector3i
+        var first := range_info.x
+        var last := range_info.y
+        var remaining := range_info.z
+        if last-first<=16: continue
+        if remaining==0:
+            if not await _heap_sort_sites(points,first,last,job): return false
+            continue
+        var a := first
+        var b := first+(last-first)/2
+        var c := last-1
+        var pivot: int
+        if points[a].w>points[b].w:
+            pivot = b if points[b].w>points[c].w else (c if points[a].w>points[c].w else a)
+        else:
+            pivot = a if points[a].w>points[c].w else (c if points[b].w>points[c].w else b)
+        var pivot_location := pivot
+        var left := first
+        var right := last
+        while true:
+            while left!=pivot and points[left].w>points[pivot_location].w:
+                if job.due():
+                    if not await job.pause(): return false
+                left += 1
+            right -= 1
+            while right!=pivot and points[pivot_location].w>points[right].w:
+                if job.due():
+                    if not await job.pause(): return false
+                right -= 1
+            if left>=right: break
+            if pivot_location==left: pivot_location = right
+            elif pivot_location==right: pivot_location = left
+            var value := points[left]
+            points[left] = points[right]
+            points[right] = value
+            left += 1
+            if job.due():
+                if not await job.pause(): return false
+        # Native introsort visits the right partition before the left one.
+        pending.append(Vector3i(first,left,remaining-1))
+        pending.append(Vector3i(left,last,remaining-1))
+    for i in range(1,points.size()):
+        if job.due():
+            if not await job.pause(): return false
+        var value := points[i]
+        var hole := i
+        while hole>0 and value.w>points[hole-1].w:
+            points[hole] = points[hole-1]
+            hole -= 1
+            if job.due():
+                if not await job.pause(): return false
+        points[hole] = value
+    return true
+
+func _heap_adjust_sites(points: Array[Vector4], first: int, hole: int, length: int, value: Vector4):
+    var top := hole
+    var child := 2*hole+2
+    while child<length:
+        if points[first+child].w>points[first+child-1].w: child -= 1
+        points[first+hole] = points[first+child]
+        hole = child
+        child = 2*(child+1)
+    if child==length:
+        points[first+hole] = points[first+child-1]
+        hole = child-1
+    var parent := (hole-1)/2
+    while hole>top and points[first+parent].w>value.w:
+        points[first+hole] = points[first+parent]
+        hole = parent
+        parent = (hole-1)/2
+    points[first+hole] = value
+
+func _heap_sort_sites(points: Array[Vector4], first: int, last: int, job: EditorBuild) -> bool:
+    var length := last-first
+    var parent := (length-2)/2
+    while parent>=0:
+        if job.due():
+            if not await job.pause(): return false
+        _heap_adjust_sites(points,first,parent,length,points[first+parent])
+        parent -= 1
+    while length>1:
+        if job.due():
+            if not await job.pause(): return false
+        length -= 1
+        var value := points[first+length]
+        points[first+length] = points[first]
+        _heap_adjust_sites(points,first,0,length,value)
+    return true
+
+func _too_close(pos: Vector2, cell: Vector2i, buckets: Dictionary) -> bool:
+    for j in range(-1,2):
+        for i in range(-1,2):
+            var key := cell+Vector2i(i,j)
+            if not buckets.has(key): continue
+            for other: Vector2 in buckets[key]:
+                if pos.distance_squared_to(other)<TREE_GAP*TREE_GAP: return true
+    return false
+
 func forest(recipe: Dictionary):
+    _forest(recipe,null)
+
+func _forest(recipe: Dictionary, job: EditorBuild) -> bool:
     var rng := RandomNumberGenerator.new()
     rng.seed = recipe.flora_seed
     var clumps := FastNoiseLite.new()
@@ -116,16 +351,20 @@ func forest(recipe: Dictionary):
     # Keep the original 40 x 40 grid at 128 m, including its seeded draw order.
     var half_cells := roundi(width/6.4)
     var spacing := width/(2.0*half_cells)
+    var world: bool = recipe.terrain==Ground.Terrain.WORLD
+    var inset := 0.0 if world else 0.22
     for j in range(-half_cells,half_cells):
         for i in range(-half_cells,half_cells):
+            if job != null and job.due():
+                if not await job.pause(): return false
             # Sample at the exact coordinates that will be stored in the instance transform.
-            var cell := Vector2(i+rng.randf_range(0.22,0.78),j+rng.randf_range(0.22,0.78))*spacing
+            var cell := Vector2(i+rng.randf_range(inset,1.0-inset),j+rng.randf_range(inset,1.0-inset))*spacing
             var x := cell.x
             var z := cell.y
             var value := clumps.get_noise_2d(x,z)
             var score: float = rng.randf()+value*recipe.cluster*0.024
             var p := land.site(x,z)
-            if p.y<land.water_at(z)+0.28: continue
+            if p.y<land.local_water(p)+0.28: continue
             if land.crossing and land.crossing.clearance(p)<2.5: continue
             var dx := land.site(x+0.5,z).y-land.site(x-0.5,z).y
             var dz := land.site(x,z+0.5).y-land.site(x,z-0.5).y
@@ -135,11 +374,16 @@ func forest(recipe: Dictionary):
     # Use a percentile of the dry, walkable samples, not a fixed noise threshold.
     if coverage<100 and not candidates.is_empty():
         var allowed := roundi(candidates.size()*coverage/100.0)
-        if allowed==0: return
+        if allowed==0: return true
         suitability.sort()
         var threshold := suitability[suitability.size()-allowed]
-        candidates = candidates.filter(func(v: Vector4): return clumps.get_noise_2d(v.x,v.z)>=threshold)
-    candidates.sort_custom(func(a: Vector4,b: Vector4): return a.w>b.w)
+        var filtered: Array[Vector4] = []
+        for point in candidates:
+            if job != null and job.due():
+                if not await job.pause(): return false
+            if clumps.get_noise_2d(point.x,point.z)>=threshold: filtered.append(point)
+        candidates = filtered
+    if not await _sort_sites(candidates,job): return false
     if recipe.get("density",0)==1:
         # Each plantable patch gets its best site before dense stands fill in.
         # Keep the ordering independent of the requested count for stable additions.
@@ -147,6 +391,8 @@ func forest(recipe: Dictionary):
         var first: Array[Vector4] = []
         var rest: Array[Vector4] = []
         for point in candidates:
+            if job != null and job.due():
+                if not await job.pause(): return false
             var patch := Vector2i(floori(point.x/16),floori(point.z/16))
             if occupied.has(patch): rest.append(point)
             else:
@@ -154,9 +400,14 @@ func forest(recipe: Dictionary):
                 first.append(point)
         first.append_array(rest)
         candidates = first
+    if world:
+        candidates = await _spaced_sites(candidates,job)
+        if job != null and not job.alive(): return false
     var groups := {}
     var variation := float(recipe.get("variation",25))*0.01
     for i in mini(tree_target,candidates.size()):
+        if job != null and job.due():
+            if not await job.pause(): return false
         var point := candidates[i]
         var p := Vector3(point.x,point.y,point.z)
         var zone := land.zone(p)
@@ -188,28 +439,37 @@ func forest(recipe: Dictionary):
             if not cache.has(form):
                 var pair := []
                 for lod in [1,2]:
+                    if job != null and job.due(2500 if lod==1 else 1000):
+                        if not await job.pause(): return false
                     if key.x>=Kind.PALM:
                         pair.append(Forms.new(recipe.flora_seed+key.y).form(key.x,crown,lod==2))
                     else:
                         pair.append(Trees.build(key.x,recipe.flora_seed+key.y,lod,{"crown":crown}))
                 cache[form] = pair
             var poses: Array = groups[cell][key]
-            var trees := batch(cache[form][0],poses,frost if key.z else wind)
+            var trees := await _batch(cache[form][0],poses,frost if key.z else wind,job)
+            if trees == null: return false
             chunk.batches.append(trees)
             chunk.meshes.append(cache[form])
             chunk.count += poses.size()
             for pose: Transform3D in poses: chunk.center += pose.origin
         chunk.center = chunk.center/chunk.count + Vector3.UP*4.0
+    return true
 
 func ground_cover(recipe: Dictionary):
+    _ground_cover(recipe,null)
+
+func _ground_cover(recipe: Dictionary, job: EditorBuild) -> bool:
     var rng := RandomNumberGenerator.new()
     rng.seed = recipe.flora_seed+1031
     var groups := {}
     var shrub_chance := 0.045*float(recipe.get("shrubs",100))/100.0
     for i in scaled_count(recipe.grass*165):
+        if job != null and job.due():
+            if not await job.pause(): return false
         var p := land.site(rng.randf_range(-spread,spread),rng.randf_range(-spread,spread))
         if land.crossing and land.crossing.clearance(p)<0.65: continue
-        var water := land.water_at(p.z)
+        var water := land.local_water(p)
         var h := p.y-water
         if h< -0.42: continue
         var zone := land.zone(p)
@@ -245,6 +505,8 @@ func ground_cover(recipe: Dictionary):
     for tile: Vector3i in groups:
         var kind := tile.z
         if not meshes.has(kind):
+            if job != null and job.due(1000):
+                if not await job.pause(): return false
             if BEND.has(kind):
                 meshes[kind] = Forms.new(3427+kind).form(kind,1.0,false)
             else:
@@ -254,18 +516,25 @@ func ground_cover(recipe: Dictionary):
                 mat.shader = Plants.WIND
                 mat.set_shader_parameter("bend",BEND[kind] if BEND.has(kind) else Plants.BEND[kind])
                 materials[kind] = mat
-        var part := batch(meshes[kind],groups[tile],materials.get(kind))
+        var part := await _batch(meshes[kind],groups[tile],materials.get(kind),job)
+        if part == null: return false
         if spread>Ground.HALF and kind not in [Plant.BUSH,Plant.REEDS]:
             part.visibility_range_end = 140
             part.visibility_range_end_margin = 12
         part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    return true
 
 func stones(recipe: Dictionary):
+    _stones(recipe,null)
+
+func _stones(recipe: Dictionary, job: EditorBuild) -> bool:
     var rocks := Batch.new(recipe.seed+873)
     var target := scaled_count(recipe.rocks)
     for i in maxi(1200,target*8):
+        if job != null and job.due():
+            if not await job.pause(): return false
         var p := land.site(rocks.rand(-spread,spread),rocks.rand(-spread,spread))
-        if p.y<land.water_at(p.z)-0.18: continue
+        if p.y<land.local_water(p)-0.18: continue
         if land.crossing and land.crossing.clearance(p)<3.0: continue
         var size := Vector3(rocks.rand(0.85,1.5),rocks.rand(0.55,1.8),1)*rocks.rand(0.35,1.81)
         var zone := land.zone(p)
@@ -275,4 +544,8 @@ func stones(recipe: Dictionary):
         rocks.clump(p,size,tint.darkened(rocks.rand(0,0.28)))
         stone_count += 1
         if stone_count==target: break
-    if stone_count: add_child(rocks.instance("Stones"))
+    if stone_count:
+        if job != null and job.due(2000):
+            if not await job.pause(): return false
+        add_child(rocks.instance("Stones"))
+    return true

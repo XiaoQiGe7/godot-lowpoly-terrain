@@ -8,24 +8,124 @@ var camps := PackedVector3Array()
 var bends := PackedFloat32Array()
 var best_score := INF
 
+# A soft main-thread budget: individual mesh commits cannot be interrupted.
+const EDITOR_BUDGET_US := 3000
+var editor_max_slice_ms := 0.0
+var editor_build_ms := 0.0
+var editor_slices := 0
+var _editor_job: EditorBuild
+
+class EditorBuild extends RefCounted:
+    signal resumed
+    var owner_ref: WeakRef
+    var ground_ref: WeakRef
+    var tree: SceneTree
+    var cancelled := false
+    var waiting := false
+    var started := Time.get_ticks_usec()
+    var slice_started := started
+    var max_slice_us := 0
+    var slices := 0
+
+    func _init(owner: Node, ground: Node):
+        owner_ref = weakref(owner)
+        ground_ref = weakref(ground)
+        tree = owner.get_tree()
+        owner.tree_exiting.connect(cancel)
+        ground.tree_exiting.connect(cancel)
+
+    func alive() -> bool:
+        if cancelled: return false
+        var owner = owner_ref.get_ref()
+        var ground = ground_ref.get_ref()
+        return is_instance_valid(owner) and is_instance_valid(ground) and owner.is_inside_tree() and ground.is_inside_tree() and not owner.is_queued_for_deletion() and not ground.is_queued_for_deletion()
+
+    func due(reserve_us := 0) -> bool:
+        return cancelled or Time.get_ticks_usec()-slice_started >= EDITOR_BUDGET_US-reserve_us
+
+    func record_slice():
+        max_slice_us = maxi(max_slice_us,Time.get_ticks_usec()-slice_started)
+        slices += 1
+
+    func pause() -> bool:
+        record_slice()
+        if not alive(): return false
+        waiting = true
+        tree.process_frame.connect(wake,CONNECT_ONE_SHOT)
+        await resumed
+        # tree_exiting wakes the await chain before the node is freed.
+        # Cancellation reads only this RefCounted state after the suspension.
+        if not alive(): return false
+        slice_started = Time.get_ticks_usec()
+        return true
+
+    func wake():
+        waiting = false
+        resumed.emit()
+
+    func cancel():
+        cancelled = true
+        if waiting:
+            if tree.process_frame.is_connected(wake): tree.process_frame.disconnect(wake)
+            wake()
+
+    func disconnect_signals():
+        for ref in [owner_ref,ground_ref]:
+            var node = ref.get_ref()
+            if is_instance_valid(node) and node.tree_exiting.is_connected(cancel):
+                node.tree_exiting.disconnect(cancel)
+
 func build(land) -> bool:
+    # With no job every checkpoint is skipped, so the call returns immediately.
+    # Callable dispatch preserves the synchronous bool API for Ground callers.
+    return _build.call(land, null)
+
+# Use a fresh hidden candidate in the tree. No Ground preload: Ground owns this
+# structure and preloading it here would create a circular dependency.
+func build_editor(land: Node3D) -> bool:
+    if not is_inside_tree() or is_queued_for_deletion() or _editor_job != null: return false
+    if not is_instance_valid(land) or not land.is_inside_tree() or land.is_queued_for_deletion(): return false
+    var job := EditorBuild.new(self,land)
+    _editor_job = job
+    var built: bool = await _build(land,job)
+    var alive := job.alive()
+    if alive:
+        job.record_slice()
+        editor_max_slice_ms = job.max_slice_us*0.001
+        editor_build_ms = (Time.get_ticks_usec()-job.started)*0.001
+        editor_slices = job.slices
+        _editor_job = null
+    job.disconnect_signals()
+    return built and alive
+
+func _build(land, job: EditorBuild) -> bool:
     # Prefer the main channel. Only consider a branch if the island can host a camp.
-    search(land,0)
+    if not await _search(land,0,job): return false
     if banks.is_empty():
-        search(land,-1)
-        search(land,1)
+        if not await _search(land,-1,job): return false
+        if not await _search(land,1,job): return false
     if banks.is_empty(): return false
+    if job != null:
+        if not await job.pause(): return false
     var bridge := Bridge.new(425).bridge()
     var span := banks[1]-banks[0]
     # Match both ends of the original 9.5 m deck without tilting the posts.
     bridge.transform = Transform3D(Basis(span/9.5,Vector3.UP,Vector3.BACK),
         banks[0].lerp(banks[1],0.5)-Vector3.UP*(Bridge.deck(4.75)-0.03))
     add_child(bridge)
-    for i in 2: camp(land,camps[i],i)
+    for i in 2:
+        if job != null:
+            if not await job.pause(): return false
+        camp(land,camps[i],i)
     return true
 
 func search(land, branch: int):
+    return _search.call(land,branch,null)
+
+func _search(land, branch: int, job: EditorBuild) -> bool:
     for z in range(-40,45):
+        if job != null and job.due():
+            if not await job.pause(): return false
         if absf(z-land.mixed.lake_z)<11: continue
         var offset: float = land.mixed.offset(z)
         if (branch==0 and offset>4) or (branch!=0 and offset<10): continue
@@ -57,9 +157,11 @@ func search(land, branch: int):
         var curves := PackedFloat32Array()
         var score := absf(length-10.0)*0.2+absf(a.y-b.y)+absf(z-18)*0.04
         for i in 2:
-            var route := approach(land,ends[i],2*i-1,4,6)
+            var route: Dictionary = await _approach(land,ends[i],2*i-1,4,6,job)
+            if job != null and not job.alive(): return false
             # Coarse samples can straddle the only flat shelf on a winding bank.
-            if route.is_empty(): route = approach(land,ends[i],2*i-1,1,1)
+            if route.is_empty(): route = await _approach(land,ends[i],2*i-1,1,1,job)
+            if job != null and not job.alive(): return false
             if route.is_empty(): break
             score += route.cost
             sites.append(route.site)
@@ -70,11 +172,18 @@ func search(land, branch: int):
             camps = sites
             bends = curves
 
+    return true
+
 func approach(land, start: Vector3, side: int, length_step: int, bend_step: int) -> Dictionary:
+    return _approach.call(land,start,side,length_step,bend_step,null)
+
+func _approach(land, start: Vector3, side: int, length_step: int, bend_step: int, job: EditorBuild) -> Dictionary:
     var best := INF
     var result := {}
     for distance in range(12,33,length_step):
         for bend in range(-12,13,bend_step):
+            if job != null and job.due():
+                if not await job.pause(): return {}
             var last := start
             var cost := absf(distance-24)*0.05
             for step in range(1,distance+1):

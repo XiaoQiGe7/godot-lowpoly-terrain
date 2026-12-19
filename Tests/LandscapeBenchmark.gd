@@ -24,7 +24,7 @@ func sample(label: String, low: bool):
         var pos := focus+Vector3(0,40,78).rotated(Vector3.UP,t*1.7-0.45)
         if low:
             pos = scene.land.site(t*40-20,26)
-            pos.y = maxf(pos.y,scene.land.water_at(pos.z))+3.0
+            pos.y = maxf(pos.y,scene.land.local_water(pos))+3.0
             focus = pos+Vector3(0,-1.5,-18)
         scene.camera.look_at_from_position(pos,focus)
         await RenderingServer.frame_post_draw

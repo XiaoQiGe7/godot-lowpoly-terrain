@@ -10,9 +10,13 @@ config_version=5
 
 [application]
 
-config/name="Terrace Lab"
+config/name="godot-lowpoly-terrain"
 run/main_scene="res://Scenes/RandomLandscape.tscn"
 config/features=PackedStringArray("4.7", "GL Compatibility")
+
+[dotnet]
+
+project/assembly_name="godot-lowpoly-terrain"
 
 [rendering]
 

@@ -63,6 +63,8 @@ func check() -> bool:
     invalid.close()
     if panel.load_recipe(FILE) or scene.recipe!=original: return false
     print("PASS locks and recipe replay")
+    if "recipes" in OS.get_cmdline_user_args(): return true
+    if not check_world(): return false
     if not check_mixed(): return false
     change(original)
     if not check_advanced(): return false
@@ -92,7 +94,7 @@ func check_combinations() -> bool:
                 return false
             for p in scene.flora.sites:
                 var ground: Vector3 = scene.land.site(p.x,p.z)
-                if p.y<scene.land.water_at(p.z) or ground!=p:
+                if p.y<scene.land.local_water(p) or ground!=p:
                     push_error("Tree at %s, offset %.9f m, water %.2f" % [p,p.y-ground.y,scene.land.water_level])
                     return false
                 if biome not in [Ground.Biome.MIXED,Ground.Biome.NATURAL] and scene.land.zone(p)!=biome:
@@ -133,6 +135,128 @@ func check_biomes() -> bool:
     change({"biome":0})
     if not scene.panel.load_recipe(FILE) or scene.flora.species!=natural: return false
     print("PASS ecology and saved natural regions")
+    return true
+
+func check_drainage() -> bool:
+    const SIDE := 17
+    var grid := PackedVector3Array()
+    for z in SIDE:
+        for x in SIDE:
+            grid.append(Vector3(x,17-z+abs(x-8),z))
+    var before := grid.duplicate()
+    var river := Ground.Hydrology.new()
+    river.build(grid,SIDE,0,100,0)
+    var outlets := 0
+    for k in grid.size():
+        var n := river.downstream[k]
+        if n<0:
+            outlets += river.flow[k]
+            continue
+        if river.spill[k]<river.spill[n] or river.flow[k]>=river.flow[n]: return false
+        if river.flow[k]>=24:
+            if grid[k].y>=river.surface[k] or river.surface[k]<river.surface[n]: return false
+    if outlets!=grid.size() or river.downstream[SIDE+1]!=2*SIDE+2: return false
+    var mouth := 16*SIDE+8
+    if river.flow[mouth]<100 or grid[mouth].y>=before[mouth].y: return false
+    var weak := Ground.Hydrology.new()
+    weak.build(before,SIDE,0,1,0)
+    if before[mouth].y!=1.0: return false
+    # Force the main valley down the diagonal not shared by the mesh triangles.
+    for z in SIDE:
+        for x in SIDE:
+            grid[z*SIDE+x].y = 17-z+abs(x+z-16)*3
+    river.build(grid,SIDE,0,100,0)
+    var diagonal := 0
+    for k in grid.size():
+        var n := river.downstream[k]
+        if n<0 or n-k!=SIDE-1 or river.flow[k]<24: continue
+        diagonal += 1
+        if grid[k-1].y>=river.surface[k-1] and grid[k+SIDE].y>=river.surface[k+SIDE]: return false
+    if diagonal==0: return false
+    # A flat basin spills over a single 4 m saddle, not the 7 m rim.
+    for k in grid.size(): grid[k].y = 7.0
+    for j in range(1,SIDE-1):
+        for i in range(1,SIDE-1): grid[j*SIDE+i].y = 2.0
+    grid[8].y = 4.0
+    var lake := Ground.Hydrology.new()
+    lake.build(grid,SIDE,0,1,0)
+    for j in range(1,SIDE-1):
+        for i in range(1,SIDE-1):
+            if lake.surface[j*SIDE+i]!=4.0: return false
+    if lake.flow[8]!=226: return false
+    for k in grid.size(): grid[k].y = 0.0
+    var peak := 8*SIDE+8
+    grid[peak].y = 12.0
+    Ground.Hydrology.new().build(grid,SIDE,0,0,3)
+    var total := 0.0
+    for p in grid: total += p.y
+    if grid[peak].y>=12 or grid[peak+1].y<=0 or not is_equal_approx(total,12.0): return false
+    print("PASS D8 descent, runoff conservation, spill elevation and slope transport")
+    return true
+
+func check_world() -> bool:
+    if not check_drainage(): return false
+    var panel = scene.panel
+    panel._reset()
+    change({"terrain":Ground.Terrain.WORLD,"biome":Ground.Biome.NATURAL,
+        "forest_width":128,"trees":180,"grass":0,"rocks":0})
+    if not panel._inputs.ca_steps.get_parent().visible: return false
+    var heights: PackedFloat32Array = scene.land.heights.duplicate()
+    var sites: PackedVector3Array = scene.flora.sites.duplicate()
+    if sites.size()!=180 or not panel.save_recipe(FILE): return false
+    for i in sites.size():
+        var p := sites[i]
+        if p.y<scene.land.local_water(p)+0.28 or p!=scene.land.site(p.x,p.z): return false
+        for j in i:
+            if Vector2(p.x-sites[j].x,p.z-sites[j].z).length()<scene.flora.TREE_GAP-0.0001:
+                push_error("Natural world trees too close: %s and %s" % [p,sites[j]])
+                return false
+    change({"trees":90})
+    if scene.flora.sites!=sites.slice(0,90): return false
+    change({"trees":180,"flora_seed":51})
+    if scene.land.heights!=heights or scene.flora.sites==sites: return false
+    change({"ca_steps":0})
+    if scene.land.heights==heights: return false
+    change({"ca_steps":panel.ADVANCED.ca_steps,"warp":0})
+    if scene.land.heights==heights: return false
+    change({"warp":24,"ca_steps":8,"trees":0})
+    for terrain_seed in range(1743,1746):
+        change({"seed":terrain_seed})
+        var wet := 0
+        for h in scene.land.heights:
+            if not is_finite(h): return false
+            if h<0: wet += 1
+        if wet==0 or wet==scene.land.heights.size(): return false
+    change({"terrain":Ground.Terrain.PLAIN})
+    if panel._inputs.ca_steps.get_parent().visible: return false
+    if not panel.load_recipe(FILE) or scene.land.heights!=heights or scene.flora.sites!=sites: return false
+    var water: PackedFloat32Array = scene.land._water_grid.duplicate()
+    var elevated := 0
+    for p in scene.land._grid:
+        var level: float = scene.land.local_water(p)
+        if not is_finite(level): return false
+        if level>0 and level>p.y: elevated += 1
+    if elevated==0: return false
+    change({"water":3,"runoff":100,"thermal":8})
+    for p in scene.flora.sites:
+        if p.y<scene.land.local_water(p)+0.28: return false
+    for p in scene.land._grid:
+        if scene.land.local_water(p)<3.0 or not p.is_finite(): return false
+    change({"water":0,"runoff":0,"thermal":panel.ADVANCED.thermal})
+    if not scene.land._water_grid.is_empty() or scene.land.heights==heights: return false
+    var weathered: PackedFloat32Array = scene.land.heights.duplicate()
+    change({"thermal":0})
+    var raw: PackedFloat32Array = scene.land.heights.duplicate()
+    if weathered==raw: return false
+    var old: Dictionary = scene.recipe.duplicate()
+    old.erase("runoff")
+    old.erase("thermal")
+    if not panel.load_recipe(FILE) or scene.land._water_grid!=water: return false
+    var file := FileAccess.open(FILE,FileAccess.WRITE)
+    file.store_string(JSON.stringify(old))
+    file.close()
+    if not panel.load_recipe(FILE) or scene.land.heights!=raw or not scene.land._water_grid.is_empty(): return false
+    print("PASS natural world masks, warp, tree spacing, drainage and legacy replay")
     return true
 
 func check_mixed() -> bool:
@@ -197,7 +321,7 @@ func check_crossings() -> bool:
         print("Crossing ",variant,": ",banks," camps ",route.camps)
         if banks.size()!=2 or route.camps.size()!=2: return false
         for p in banks:
-            if p.y<scene.land.water_at(p.z)+0.55: return false
+            if p.y<scene.land.local_water(p)+0.55: return false
         for p in scene.flora.sites:
             if route.clearance(p)<2.5: return false
         if DisplayServer.get_name()!="headless":
@@ -212,6 +336,7 @@ func check_crossings() -> bool:
         if not scene.panel.load_recipe(FILE) or not scene.land.crossing or scene.land.crossing.banks!=banks: return false
     scene.panel._reset()
     if scene.land.crossing: return false
+
     print("PASS mixed crossings, tree clearance, toggle and recipe replay")
     return true
 
@@ -443,12 +568,17 @@ func run():
     DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path("res://artifacts"))
     root.add_child(scene)
     await process_frame
+    # Generator checks intentionally bypass editor discard prompts.
+    scene.panel.generate.disconnect(scene.map_editor.request_generation)
+    scene.panel.generate.connect(scene.generate)
     var ok := false
     var args := OS.get_cmdline_user_args()
     if "lod" in args: ok = await check_lod()
     elif "biomes" in args: ok = await check_biomes()
     elif "combinations" in args: ok = check_combinations()
     elif "layouts" in args: ok = check_layouts()
+    elif "world" in args: ok = check_world()
+    elif "recipes" in args: ok = check()
     elif "crossings" in args: ok = await check_crossings()
     elif DisplayServer.get_name()=="headless": ok = check() and await check_crossings()
     else: ok = await capture()

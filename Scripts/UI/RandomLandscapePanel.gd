@@ -12,6 +12,7 @@ const DEFAULTS := {
 const ADVANCED := {
 	"coverage": 100, "patch_size": 24, "crown": 100,
 	"variation": 25, "shrubs": 100, "roughness": 0,
+	"ca_steps": 3, "warp": 12, "runoff": 50, "thermal": 3,
 }
 const MIXED := Ground.Terrain.MIXED
 const MIX_DEFAULTS := {
@@ -110,6 +111,13 @@ func _ready() -> void:
 	_slider("shrubs", "灌木密度", 0, 250, "%")
 	_inputs["shrubs"].tooltip_text = "调整草量中灌木的占比，100% 为原始密度"
 	_slider("roughness", "地表粗糙", 0, 100, "%")
+	_slider("ca_steps", "元胞迭代", 0, 8, " 次")
+	_slider("warp", "边界扭曲", 0, 24, " 米")
+	_slider("runoff", "径流强度", 0, 100, "%")
+	_slider("thermal", "热力侵蚀", 0, 8, " 次")
+	_inputs["runoff"].tooltip_text = "径流越强，越小的汇水区也能形成河道。0 关闭河流侵蚀和高地湖泊。"
+	_inputs["thermal"].tooltip_text = "陡坡上的土石向低处移动。两项均为 0 时恢复原始地形。"
+	_inputs["ca_steps"].tooltip_text = "迭代次数越多，零散的陆地和山地越容易合并或消失。"
 	_label(_fields, "修改后点击「生成」，可保留当前种子。", MUTED, 13)
 
 	var mixed := _page(scroll, "地貌")
@@ -175,6 +183,8 @@ func _sync_mix_tab(terrain: int) -> void:
 	if terrain != MIXED and _tabs.current_tab == 2:
 		_tabs.current_tab = 0
 	_tabs.set_tab_disabled(2, terrain != MIXED)
+	for key in ["ca_steps", "warp", "runoff", "thermal"]:
+		_inputs[key].get_parent().visible = terrain == Ground.Terrain.WORLD
 
 
 func apply_preset(index: int) -> void:
@@ -266,6 +276,9 @@ func load_recipe(path: String) -> bool:
 	if not data.has("version"): data["version"] = 1
 	if not data.has("forest_width"): data["forest_width"] = Ground.HALF * 2
 	if not data.has("density"): data["density"] = 0
+	# Natural worlds saved before drainage used the unmodified bed and a flat sea.
+	if (data.get("terrain") is int or data.get("terrain") is float) and data.terrain == Ground.Terrain.WORLD:
+		data.merge({"runoff": 0, "thermal": 0}, false)
 	data.merge(ADVANCED, false)
 	data.merge(MIX_DEFAULTS, false)
 	if data.size() != _inputs.size() + 1 or not (data.version is int or data.version is float):
